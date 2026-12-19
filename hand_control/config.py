@@ -30,18 +30,12 @@ class AppSettings:
     inference_scale: float = 0.70
     # This field stores the cursor smoothing amount.
     smoothing: float = 0.50
-    # This field stores extra responsiveness for large pointer jumps.
-    motion_boost: float = 0.22
-    # This field stores the click cooldown in seconds.
-    click_cooldown: float = 0.32
-    # This field stores the media gesture double-tap window in seconds.
-    media_tap_window: float = 0.45
+    # seconds a pinch must be held before it becomes a drag
+    drag_hold: float = 0.35
     # This field stores the scroll sensitivity multiplier.
     scroll_sensitivity: float = 1250.0
     # This field stores the screen-edge padding ratio.
     edge_padding: float = 0.08
-    # This field stores the central dead-zone ratio.
-    dead_zone: float = 0.04
     # This field stores whether mouse and key control is enabled.
     controls_enabled: bool = True
 

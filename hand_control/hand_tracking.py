@@ -1,4 +1,5 @@
 # This import provides frame timing for FPS calculations.
+import math
 import time
 # This import provides OpenCV camera and drawing support.
 import cv2
@@ -51,6 +52,8 @@ class HandTracker:
         self.last_frame_time = time.monotonic()
         # This line stores the current FPS estimate.
         self.current_fps = 0.0
+        self.last_timestamp = 0
+        self.last_hand = None
 
     # This method reports whether the selected camera opened successfully.
     def is_ready(self) -> bool:
@@ -74,7 +77,8 @@ class HandTracker:
         # This line wraps the downscaled frame in the MediaPipe image container.
         mp_image = Image(image_format=ImageFormat.SRGB, data=inference_frame)
         # This line creates a millisecond timestamp for the video task API.
-        timestamp_ms = int(time.monotonic() * 1000)
+        timestamp_ms = max(int(time.monotonic() * 1000), self.last_timestamp + 1)
+        self.last_timestamp = timestamp_ms
         # This line processes the frame for hand landmarks with the Tasks API.
         results = self.hands.detect_for_video(mp_image, timestamp_ms)
         # This line creates a list for normalized hand landmark sets.
@@ -105,14 +109,17 @@ class HandTracker:
         # This line returns the reciprocal FPS estimate.
         return 1.0 / elapsed
 
-    # This method chooses the dominant hand by largest bounding area.
     def select_dominant_hand(self, all_landmarks):
-        # This line returns no dominant hand when nothing was detected.
+        """Keep following the same hand; only pick the largest when starting."""
         if not all_landmarks:
-            # This line signals that no hand is available.
+            self.last_hand = None
             return None
-        # This line returns the hand with the largest normalized bounding box area.
-        return max(all_landmarks, key=self.hand_area)
+        if self.last_hand is None:
+            chosen = max(all_landmarks, key=self.hand_area)
+        else:
+            chosen = min(all_landmarks, key=lambda hand: math.dist(hand[0], self.last_hand))
+        self.last_hand = chosen[0]
+        return chosen
 
     # This method draws landmark connections and landmark points on the frame.
     def draw_hand_landmarks(self, frame, landmarks) -> None:
@@ -181,7 +188,7 @@ class HandTracker:
         # This line draws the control-enabled label.
         cv2.putText(frame, f"Controls: {control_label}", (20, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0) if controls_enabled else (0, 0, 255), 2)
         # This line draws a compact gesture help strip at the bottom.
-        cv2.putText(frame, "Open Palm Move | Two Finger Swipe Scroll | Touch Index+Middle Twice For Media | Ring Pinch Hold", (20, frame.shape[0] - 120), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (180, 220, 255), 1)
+        cv2.putText(frame, "Palm move | Pinch click, hold to drag | Two fingers scroll | Fist pause", (20, frame.shape[0] - 120), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (180, 220, 255), 1)
 
     # This method converts an OpenCV frame into a Qt-friendly RGB array.
     def to_rgb_image(self, frame):

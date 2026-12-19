@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QFormLayout, Q
 from hand_control.config import MODELS_DIR, AppSettings, load_settings, save_settings
 # This import loads the desktop automation controller.
 from hand_control.desktop_control import DesktopController
+from hand_control.filters import OneEuroFilter
 # This import loads gesture interpretation.
 from hand_control.gestures import GestureInterpreter
 # This import loads the hand tracking service.
@@ -42,40 +43,22 @@ class TrackingWorker(QThread):
         # This line stores the running flag for loop control.
         self.running = False
         # This line stores the last smoothed screen x coordinate.
-        self.smoothed_x = None
+        self.filter_x = OneEuroFilter()
         # This line stores the last smoothed screen y coordinate.
-        self.smoothed_y = None
+        self.filter_y = OneEuroFilter()
         # This line caches the primary screen size once to avoid repeated calls.
         self.screen_width, self.screen_height = self.controller_screen_size()
 
     # This method maps normalized hand coordinates into screen coordinates.
     def map_to_screen(self, pointer_x: float, pointer_y: float):
-        # This line applies configurable edge padding to the x coordinate.
-        adjusted_x = self.apply_padding(pointer_x, self.settings.edge_padding)
-        # This line applies configurable edge padding to the y coordinate.
-        adjusted_y = self.apply_padding(pointer_y, self.settings.edge_padding)
-        # This line applies a central dead zone to reduce small tremors.
-        adjusted_x = self.apply_dead_zone(adjusted_x, self.settings.dead_zone)
-        # This line applies a central dead zone to reduce small tremors.
-        adjusted_y = self.apply_dead_zone(adjusted_y, self.settings.dead_zone)
-        # This line converts the normalized x coordinate into pixels.
-        target_x = int(adjusted_x * self.screen_width)
-        # This line converts the normalized y coordinate into pixels.
-        target_y = int(adjusted_y * self.screen_height)
-        # This line calculates the current pointer jump distance for adaptive smoothing.
-        distance = 0.0 if self.smoothed_x is None or self.smoothed_y is None else (((target_x - self.smoothed_x) ** 2) + ((target_y - self.smoothed_y) ** 2)) ** 0.5
-        # This line converts the jump distance into an extra responsiveness boost.
-        dynamic_boost = min(self.settings.motion_boost, distance / max(self.screen_width, self.screen_height))
-        # This line combines the base smoothing with the dynamic boost.
-        alpha = max(0.08, min(0.92, self.settings.smoothing + dynamic_boost))
-        # This line smooths the x coordinate using the adaptive factor.
-        self.smoothed_x = target_x if self.smoothed_x is None else int((alpha * target_x) + ((1.0 - alpha) * self.smoothed_x))
-        # This line smooths the y coordinate using the adaptive factor.
-        self.smoothed_y = target_y if self.smoothed_y is None else int((alpha * target_y) + ((1.0 - alpha) * self.smoothed_y))
-        # This line returns the smoothed screen coordinates.
-        return self.smoothed_x, self.smoothed_y
+        now = time.monotonic()
+        # higher slider value = less smoothing
+        cutoff = 0.3 + self.settings.smoothing * 2.5
+        self.filter_x.min_cutoff = self.filter_y.min_cutoff = cutoff
+        x = self.filter_x(self.apply_padding(pointer_x, self.settings.edge_padding), now)
+        y = self.filter_y(self.apply_padding(pointer_y, self.settings.edge_padding), now)
+        return x * self.screen_width, y * self.screen_height
 
-    # This helper returns the primary screen size from PyAutoGUI.
     def controller_screen_size(self):
         # This import is local so GUI startup stays lightweight.
         import pyautogui
@@ -90,17 +73,6 @@ class TrackingWorker(QThread):
         return max(0.0, min(1.0, (value - padding) / max(1.0 - (padding * 2.0), 1e-6)))
 
     # This helper reduces sensitivity around the center of the screen.
-    def apply_dead_zone(self, value: float, dead_zone: float) -> float:
-        # This line calculates the distance from the center.
-        distance = value - 0.5
-        # This line returns exact center when the movement is tiny.
-        if abs(distance) < dead_zone:
-            # This line locks the coordinate to the center.
-            return 0.5
-        # This line returns the unchanged coordinate outside the dead zone.
-        return value
-
-    # This method runs the tracking loop on the worker thread.
     def run(self) -> None:
         # This line sets the running flag before service startup.
         self.running = True
@@ -139,9 +111,14 @@ class TrackingWorker(QThread):
                 # This line stores a default gesture strength for the UI.
                 gesture_strength = "0.00"
                 # This line processes the dominant hand when one exists.
+                if dominant is None:
+                    if self.interpreter.reset():
+                        self.controller.release_drag()
+                    self.filter_x.reset()
+                    self.filter_y.reset()
                 if dominant is not None:
-                    # This line interprets the dominant hand into a gesture decision.
-                    decision = self.interpreter.interpret(dominant)
+                    self.interpreter.drag_hold = self.settings.drag_hold
+                    decision = self.interpreter.interpret(dominant, aspect=frame.shape[1] / frame.shape[0])
                     # This line updates the visible gesture label.
                     gesture_name = decision.name
                     # This line updates the gesture strength label.
@@ -199,10 +176,11 @@ class MainWindow(QMainWindow):
         self.settings = load_settings()
         # This line creates the desktop automation controller.
         self.controller = DesktopController()
+        self.loading = True
         # This line stores the worker thread reference.
         self.worker = None
         # This line sets the main window title.
-        self.setWindowTitle("Aurora Hand Control")
+        self.setWindowTitle("GestureDesk")
         # This line sets a comfortable starting window size.
         self.resize(1440, 900)
         # This line applies the rich window styling and typography.
@@ -269,7 +247,7 @@ class MainWindow(QMainWindow):
         # This line creates the header layout.
         header_layout = QVBoxLayout()
         # This line creates the title label.
-        self.title_label = QLabel("Aurora Hand Control")
+        self.title_label = QLabel("GestureDesk")
         # This line marks the title for custom styling.
         self.title_label.setObjectName("TitleLabel")
         # This line creates the subtitle label.
@@ -350,8 +328,8 @@ class MainWindow(QMainWindow):
         self.profile_combo = QComboBox()
         # This line creates the smoothing slider.
         self.smoothing_slider = QSlider(Qt.Orientation.Horizontal)
-        # This line creates the click cooldown slider.
-        self.cooldown_slider = QSlider(Qt.Orientation.Horizontal)
+        # This line creates the hold-to-drag slider.
+        self.drag_slider = QSlider(Qt.Orientation.Horizontal)
         # This line creates the scroll sensitivity slider.
         self.scroll_slider = QSlider(Qt.Orientation.Horizontal)
         # This line creates the gesture status label.
@@ -394,8 +372,8 @@ class MainWindow(QMainWindow):
         self.help_box = QTextEdit()
         # This line configures the smoothing slider range.
         self.smoothing_slider.setRange(5, 95)
-        # This line configures the click cooldown slider range.
-        self.cooldown_slider.setRange(10, 100)
+        # This line configures the hold-to-drag slider range.
+        self.drag_slider.setRange(20, 80)
         # This line configures the scroll sensitivity slider range.
         self.scroll_slider.setRange(100, 1600)
         # This line makes the help panel read-only.
@@ -403,7 +381,7 @@ class MainWindow(QMainWindow):
         # This line limits the help panel height so controls stay reachable.
         self.help_box.setMaximumHeight(190)
         # This line fills the help panel with the gesture guide.
-        self.help_box.setPlainText("Gesture Guide\n\nOpen Palm: move cursor\nThumb + Index: left click\nThumb + Index while Middle is raised: drag\nThumb + Middle: right click\nTwo fingers raised and separated: swipe scroll\nTap Index + Middle fingertips together twice: play or pause\nThumb + Ring: precision hold\nClosed Fist: pause movement")
+        self.help_box.setPlainText("Gesture Guide\n\nOpen Palm or Point: move cursor\nQuick Thumb + Index pinch: left click\nHold the pinch or move while pinching: drag\nThumb + Middle: right click\nIndex + Middle spread, move up or down: scroll\nIndex + Middle together, twice: play or pause\nThumb + Ring: hold still\nClosed Fist: pause")
         # This line adds the available operation profiles.
         self.profile_combo.addItems(["Balanced", "Fast", "Precision", "Low Light"])
         # This line adds a friendly default camera list.
@@ -418,8 +396,8 @@ class MainWindow(QMainWindow):
         form_layout.addRow("Profile", self.profile_combo)
         # This line adds the smoothing row.
         form_layout.addRow("Smoothing", self.smoothing_slider)
-        # This line adds the click cooldown row.
-        form_layout.addRow("Click Cooldown", self.cooldown_slider)
+        # This line adds the hold-to-drag row.
+        form_layout.addRow("Hold To Drag", self.drag_slider)
         # This line adds the scroll sensitivity row.
         form_layout.addRow("Scroll Sensitivity", self.scroll_slider)
         # This line adds the start button to the controls layout.
@@ -486,8 +464,8 @@ class MainWindow(QMainWindow):
         self.profile_combo.currentTextChanged.connect(self.apply_profile)
         # This line connects the smoothing slider to settings persistence.
         self.smoothing_slider.valueChanged.connect(self.update_settings_from_ui)
-        # This line connects the cooldown slider to settings persistence.
-        self.cooldown_slider.valueChanged.connect(self.update_settings_from_ui)
+        # This line connects the hold-to-drag slider to settings persistence.
+        self.drag_slider.valueChanged.connect(self.update_settings_from_ui)
         # This line connects the scroll slider to settings persistence.
         self.scroll_slider.valueChanged.connect(self.update_settings_from_ui)
         # This line performs an initial setup check after the widgets exist.
@@ -495,6 +473,7 @@ class MainWindow(QMainWindow):
 
     # This method fills the widgets with the saved settings values.
     def populate_from_settings(self) -> None:
+        self.loading = True
         # This line sets the control toggle from saved settings.
         self.controls_checkbox.setChecked(self.settings.controls_enabled)
         # This line selects the saved operation profile when available.
@@ -503,15 +482,18 @@ class MainWindow(QMainWindow):
         self.camera_combo.setCurrentIndex(max(0, min(self.settings.camera_index, self.camera_combo.count() - 1)))
         # This line converts the saved smoothing value into slider units.
         self.smoothing_slider.setValue(int(self.settings.smoothing * 100))
-        # This line converts the saved cooldown into slider units.
-        self.cooldown_slider.setValue(int(self.settings.click_cooldown * 100))
+        # This line converts the saved delay into slider units.
+        self.drag_slider.setValue(int(self.settings.drag_hold * 100))
         # This line converts the saved scroll sensitivity into slider units.
         self.scroll_slider.setValue(int(self.settings.scroll_sensitivity))
         # This line refreshes the visible profile label.
         self.profile_label.setText(f"Profile: {self.settings.control_profile}")
+        self.loading = False
 
     # This method reads widget state back into the shared settings object.
     def update_settings_from_ui(self) -> None:
+        if self.loading:
+            return
         # This line stores the selected camera index.
         self.settings.camera_index = int(self.camera_combo.currentData())
         # This line stores the selected control profile.
@@ -520,8 +502,8 @@ class MainWindow(QMainWindow):
         self.settings.controls_enabled = self.controls_checkbox.isChecked()
         # This line stores the smoothing value as a ratio.
         self.settings.smoothing = self.smoothing_slider.value() / 100.0
-        # This line stores the click cooldown as seconds.
-        self.settings.click_cooldown = self.cooldown_slider.value() / 100.0
+        # This line stores the hold-to-drag as seconds.
+        self.settings.drag_hold = self.drag_slider.value() / 100.0
         # This line stores the scroll sensitivity as a raw multiplier.
         self.settings.scroll_sensitivity = float(self.scroll_slider.value())
         # This line persists the updated settings to disk.
@@ -531,14 +513,16 @@ class MainWindow(QMainWindow):
 
     # This method applies a one-click operation profile to the tuning controls.
     def apply_profile(self, profile_name: str) -> None:
+        if self.loading:
+            return
         # This line stores the selected profile name immediately.
         self.settings.control_profile = profile_name
         # This line applies the fast profile for lower lag and stronger movement.
         if profile_name == "Fast":
             # This line sets faster smoothing for the fast profile.
             self.smoothing_slider.setValue(68)
-            # This line sets a shorter click cooldown for the fast profile.
-            self.cooldown_slider.setValue(24)
+            # This line sets a shorter hold-to-drag for the fast profile.
+            self.drag_slider.setValue(24)
             # This line sets stronger scrolling for the fast profile.
             self.scroll_slider.setValue(1500)
             # This line sets a smaller inference frame for the fast profile.
@@ -547,8 +531,8 @@ class MainWindow(QMainWindow):
         elif profile_name == "Precision":
             # This line sets steadier smoothing for the precision profile.
             self.smoothing_slider.setValue(38)
-            # This line sets a safer click cooldown for the precision profile.
-            self.cooldown_slider.setValue(42)
+            # This line sets a safer hold-to-drag for the precision profile.
+            self.drag_slider.setValue(42)
             # This line sets gentler scrolling for the precision profile.
             self.scroll_slider.setValue(850)
             # This line keeps more inference detail for precision tracking.
@@ -557,8 +541,8 @@ class MainWindow(QMainWindow):
         elif profile_name == "Low Light":
             # This line sets moderate smoothing for low-light tracking.
             self.smoothing_slider.setValue(46)
-            # This line sets a moderate click cooldown for low-light tracking.
-            self.cooldown_slider.setValue(48)
+            # This line sets a moderate hold-to-drag for low-light tracking.
+            self.drag_slider.setValue(48)
             # This line sets moderate scroll sensitivity for low-light tracking.
             self.scroll_slider.setValue(1000)
             # This line uses a larger inference frame for weak camera detail.
@@ -567,8 +551,8 @@ class MainWindow(QMainWindow):
         else:
             # This line sets balanced smoothing for everyday use.
             self.smoothing_slider.setValue(50)
-            # This line sets balanced click cooldown for everyday use.
-            self.cooldown_slider.setValue(32)
+            # This line sets balanced hold-to-drag for everyday use.
+            self.drag_slider.setValue(32)
             # This line sets balanced scroll sensitivity for everyday use.
             self.scroll_slider.setValue(1250)
             # This line sets balanced inference size for everyday use.

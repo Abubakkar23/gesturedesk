@@ -1,190 +1,170 @@
-# This import provides data classes for structured gesture results.
-from dataclasses import dataclass
-# This import provides math helpers for landmark distance checks.
+"""Turn 21 hand landmarks into gestures and then into mouse and media actions.
+
+Nothing here touches the camera or the mouse, so all of it can be tested.
+"""
 import math
-# This import provides gesture timing for double-tap recognition.
 import time
+from dataclasses import dataclass
+
+# MediaPipe landmark numbers
+WRIST, THUMB_TIP, INDEX_MCP, MIDDLE_MCP = 0, 4, 5, 9
+# finger name -> (knuckle, middle joint, tip)
+FINGERS = {"index": (5, 6, 8), "middle": (9, 10, 12), "ring": (13, 14, 16), "pinky": (17, 18, 20)}
+
+# All distances are measured in "palm lengths" (wrist to middle knuckle)
+PINCH_ON, PINCH_OFF = 0.38, 0.55
+TOGETHER_ON, TOGETHER_OFF = 0.26, 0.34
+APART = 0.45
+
+# A new pose must be seen for this long, and this many frames, before it counts
+CONFIRM_SECONDS, CONFIRM_FRAMES = 0.06, 2
+# A pinch released sooner than this without moving is a click, otherwise a drag
+DRAG_HOLD_SECONDS = 0.35
+DRAG_MOVE = 0.04
+DOUBLE_TAP_SECONDS = 0.6
+
+POSES = ("palm", "point", "pinch", "right", "precision", "two_apart", "two_together", "fist")
 
 
-# This data class carries the interpreted hand control state.
+def classify(landmarks, previous: str = "tracking", aspect: float = 16 / 9):
+    """Return (pose name, confidence from 0 to 1) for one frame.
+
+    aspect is the frame width divided by height: without it, horizontal and
+    vertical distances are on different scales and pinches are misread.
+    """
+    points = [(x * aspect, y) for x, y in landmarks]
+
+    def dist(a, b):
+        return math.dist(points[a], points[b])
+
+    palm = max(dist(WRIST, MIDDLE_MCP), 1e-6)
+    # measured from the wrist, so it works at any rotation of the hand
+    extended = {name: dist(WRIST, tip) > dist(WRIST, pip) * 1.12
+                for name, (_, pip, tip) in FINGERS.items()}
+    # a curled finger in a fist lies near the thumb but must not count as a pinch
+    reach = {name: dist(WRIST, tip) > dist(WRIST, mcp) * 1.10
+             for name, (mcp, _, tip) in FINGERS.items()}
+    pinch = {name: dist(THUMB_TIP, FINGERS[name][2]) / palm for name in ("index", "middle", "ring")}
+
+    closest = min(pinch, key=pinch.get)
+    for finger, pose in (("index", "pinch"), ("middle", "right"), ("ring", "precision")):
+        limit = PINCH_OFF if previous == pose else PINCH_ON
+        if finger == closest and pinch[finger] < limit and reach[finger]:
+            return pose, max(0.0, min(1.0, 1.0 - pinch[finger]))
+
+    up = [name for name, is_up in extended.items() if is_up]
+    if not up:
+        return "fist", 1.0
+    if len(up) == 4:
+        return "palm", 1.0
+    if up == ["index"]:
+        return "point", 1.0
+    if up == ["index", "middle"]:
+        spacing = dist(8, 12) / palm
+        if spacing < (TOGETHER_OFF if previous == "two_together" else TOGETHER_ON):
+            return "two_together", 1.0
+        if spacing > APART or previous == "two_apart" and spacing > TOGETHER_OFF:
+            return "two_apart", min(1.0, spacing)
+    return "tracking", 0.4
+
+
 @dataclass
 class GestureDecision:
-    # This field stores the user-facing gesture name.
     name: str
-    # This field stores the pointer x position in normalized screen space.
     pointer_x: float
-    # This field stores the pointer y position in normalized screen space.
     pointer_y: float
-    # This field stores the high-level action keyword for the desktop controller.
     action: str
-    # This field stores the amount of scrolling to apply for this frame.
-    scroll_delta: float
-    # This field stores whether pointer movement should remain active.
-    move_enabled: bool
-    # This field stores a gesture strength value for UI feedback.
-    strength: float
+    scroll_delta: float = 0.0
+    move_enabled: bool = False
+    strength: float = 0.0
 
 
-# This helper returns the Euclidean distance between two landmarks.
-def landmark_distance(first_point, second_point) -> float:
-    # This line calculates the horizontal difference between the points.
-    delta_x = first_point[0] - second_point[0]
-    # This line calculates the vertical difference between the points.
-    delta_y = first_point[1] - second_point[1]
-    # This line returns the two-dimensional distance.
-    return math.hypot(delta_x, delta_y)
+NAMES = {"palm": "Open Palm", "point": "Point", "pinch": "Index Pinch", "right": "Middle Pinch",
+         "precision": "Ring Pinch Hold", "two_apart": "Two Finger Scroll",
+         "two_together": "Fingers Together", "fist": "Closed Fist", "tracking": "Tracking"}
 
 
-# This helper decides whether a finger is extended.
-def is_finger_up(tip_point, pip_point) -> bool:
-    # This line returns true when the fingertip is visually above the joint.
-    return tip_point[1] < pip_point[1]
-
-
-# This class converts hand landmarks into stable app gestures.
 class GestureInterpreter:
-    # This initializer creates gesture state used across frames.
-    def __init__(self) -> None:
-        # This line stores the running anchor used for scroll swipes.
-        self.scroll_anchor_y = None
-        # This line stores whether the media tap pose is active in this moment.
-        self.media_tap_active = False
-        # This line stores the time of the last media tap edge.
-        self.last_media_tap_time = 0.0
+    """Keeps state between frames, so actions fire once and do not flicker."""
 
-    # This method interprets a dominant hand into a gesture decision.
-    def interpret(self, landmarks) -> GestureDecision:
-        # This line reads the current monotonic time for temporal gestures.
-        now = time.monotonic()
-        # This line stores the wrist landmark for later ratios.
-        wrist = landmarks[0]
-        # This line stores the thumb tip landmark.
-        thumb_tip = landmarks[4]
-        # This line stores the index fingertip landmark.
-        index_tip = landmarks[8]
-        # This line stores the middle fingertip landmark.
-        middle_tip = landmarks[12]
-        # This line stores the ring fingertip landmark.
-        ring_tip = landmarks[16]
-        # This line stores the pinky fingertip landmark.
-        pinky_tip = landmarks[20]
-        # This line stores the index finger joint landmark.
-        index_pip = landmarks[6]
-        # This line stores the middle finger joint landmark.
-        middle_pip = landmarks[10]
-        # This line stores the ring finger joint landmark.
-        ring_pip = landmarks[14]
-        # This line stores the pinky finger joint landmark.
-        pinky_pip = landmarks[18]
-        # This line measures the base hand scale for normalization.
-        hand_scale = max(landmark_distance(wrist, middle_tip), 0.05)
-        # This line measures thumb-to-index closeness for left click detection.
-        index_pinch = landmark_distance(thumb_tip, index_tip) / hand_scale
-        # This line measures thumb-to-middle closeness for right click detection.
-        middle_pinch = landmark_distance(thumb_tip, middle_tip) / hand_scale
-        # This line measures thumb-to-ring closeness for precision hold detection.
-        ring_pinch = landmark_distance(thumb_tip, ring_tip) / hand_scale
-        # This line measures the spacing between index and middle fingers.
-        two_finger_spacing = landmark_distance(index_tip, middle_tip) / hand_scale
-        # This line measures whether the index and middle fingertips are touching each other.
-        index_middle_tap = landmark_distance(index_tip, middle_tip) / hand_scale
-        # This line checks whether the index finger is raised.
-        index_up = is_finger_up(index_tip, index_pip)
-        # This line checks whether the middle finger is raised.
-        middle_up = is_finger_up(middle_tip, middle_pip)
-        # This line checks whether the ring finger is raised.
-        ring_up = is_finger_up(ring_tip, ring_pip)
-        # This line checks whether the pinky finger is raised.
-        pinky_up = is_finger_up(pinky_tip, pinky_pip)
-        # This line stores the normalized pointer x from the index-middle midpoint.
-        pointer_x = (index_tip[0] + middle_tip[0]) / 2.0
-        # This line stores the normalized pointer y from the index-middle midpoint.
-        pointer_y = (index_tip[1] + middle_tip[1]) / 2.0
-        # This line detects a fully closed fist state.
-        fist_closed = not index_up and not middle_up and not ring_up and not pinky_up
-        # This line detects a stable open-palm state.
-        open_palm = index_up and middle_up and ring_up and pinky_up
-        # This line detects an index-thumb pinch without requiring the bent index finger to still look raised.
-        index_pinch_pose = index_pinch < 0.34 and middle_pinch > 0.32 and ring_pinch > 0.32
-        # This line detects a middle-thumb pinch without requiring the bent middle finger to still look raised.
-        middle_pinch_pose = middle_pinch < 0.34 and index_pinch > 0.32 and ring_pinch > 0.32
-        # This line detects a ring-thumb pinch before the closed-fist logic can swallow it.
-        ring_pinch_pose = ring_pinch < 0.36 and index_pinch > 0.32 and middle_pinch > 0.32
-        # This line detects a two-finger navigation pose used for scrolling.
-        scroll_pose = index_up and middle_up and two_finger_spacing > 0.24 and index_pinch > 0.40 and middle_pinch > 0.40 and ring_pinch > 0.36
-        # This line detects a drag pose as an index pinch while the middle finger is visibly raised.
-        drag_pose = index_pinch_pose and middle_up
-        # This line detects a media tap pose by touching index and middle fingertips together.
-        media_tap_pose = index_up and middle_up and index_middle_tap < 0.18 and index_pinch > 0.38 and middle_pinch > 0.38
-        # This line resets the scroll anchor when scroll mode is not active.
-        if not scroll_pose:
-            # This line clears the stored scroll anchor.
-            self.scroll_anchor_y = None
-        # This line handles the media double-tap gesture on the pinch edge.
-        if media_tap_pose:
-            # This line checks whether the gesture just became active.
-            if not self.media_tap_active:
-                # This line checks whether a second tap arrived inside the allowed window.
-                if now - self.last_media_tap_time <= 0.45:
-                    # This line clears the last tap time after a complete double tap.
-                    self.last_media_tap_time = 0.0
-                    # This line marks the media tap as active for edge detection.
-                    self.media_tap_active = True
-                    # This line builds the media-toggle gesture result.
-                    return GestureDecision(name="Double Tap Media", pointer_x=pointer_x, pointer_y=pointer_y, action="media_toggle", scroll_delta=0.0, move_enabled=False, strength=1.0)
-                # This line stores the first tap time while waiting for the second one.
-                self.last_media_tap_time = now
-            # This line marks the media tap pose as active for this frame.
-            self.media_tap_active = True
-            # This line builds a hold state while the tap gesture is armed.
-            return GestureDecision(name="Media Tap Armed", pointer_x=pointer_x, pointer_y=pointer_y, action="pause", scroll_delta=0.0, move_enabled=False, strength=0.8)
-        # This line clears the media tap edge state when the pose is released.
-        self.media_tap_active = False
-        # This line handles precision hold before closed fist detection can hide the ring pinch.
-        if ring_pinch_pose:
-            # This line builds a precision hold gesture result.
-            return GestureDecision(name="Ring Pinch Hold", pointer_x=pointer_x, pointer_y=pointer_y, action="pause", scroll_delta=0.0, move_enabled=False, strength=max(0.0, min(1.0, 1.0 - ring_pinch)))
-        # This line returns a no-move pause state for a closed fist.
-        if fist_closed:
-            # This line clears the media tap state during the pause pose.
-            self.media_tap_active = False
-            # This line builds the paused gesture result.
-            return GestureDecision(name="Closed Fist", pointer_x=pointer_x, pointer_y=pointer_y, action="pause", scroll_delta=0.0, move_enabled=False, strength=1.0)
-        # This line returns a drag gesture when the drag pose is active.
-        if drag_pose:
-            # This line builds the drag gesture result.
-            return GestureDecision(name="Drag", pointer_x=pointer_x, pointer_y=pointer_y, action="drag", scroll_delta=0.0, move_enabled=True, strength=max(0.0, min(1.0, 1.0 - index_pinch)))
-        # This line returns a left-click gesture when the index pinch is detected.
-        if index_pinch_pose:
-            # This line builds the left-click gesture result.
-            return GestureDecision(name="Index Pinch", pointer_x=pointer_x, pointer_y=pointer_y, action="left_click", scroll_delta=0.0, move_enabled=True, strength=max(0.0, min(1.0, 1.0 - index_pinch)))
-        # This line returns a right-click gesture when the middle pinch is detected.
-        if middle_pinch_pose:
-            # This line builds the right-click gesture result.
-            return GestureDecision(name="Middle Pinch", pointer_x=pointer_x, pointer_y=pointer_y, action="right_click", scroll_delta=0.0, move_enabled=True, strength=max(0.0, min(1.0, 1.0 - middle_pinch)))
-        # This line returns a scroll gesture when the two-finger pose is active.
-        if scroll_pose:
-            # This line calculates the shared vertical position of the two main fingers.
-            current_scroll_y = (index_tip[1] + middle_tip[1]) / 2.0
-            # This line initializes the scroll anchor on the first scroll frame.
-            if self.scroll_anchor_y is None:
-                # This line stores the current scroll anchor position.
-                self.scroll_anchor_y = current_scroll_y
-            # This line calculates the signed movement against the last anchor.
-            raw_scroll_delta = self.scroll_anchor_y - current_scroll_y
-            # This line refreshes the scroll anchor with a stable trailing average.
-            self.scroll_anchor_y = (self.scroll_anchor_y * 0.55) + (current_scroll_y * 0.45)
-            # This line suppresses tiny unintended jitter during scroll mode.
-            filtered_scroll_delta = 0.0 if abs(raw_scroll_delta) < 0.012 else raw_scroll_delta
-            # This line chooses the user-facing scroll direction label.
-            scroll_name = "Two Finger Swipe Up" if filtered_scroll_delta > 0.0 else "Two Finger Swipe Down"
-            # This line keeps the neutral scroll label when no movement is present.
-            scroll_name = "Two Finger Scroll" if filtered_scroll_delta == 0.0 else scroll_name
-            # This line builds the scroll gesture result.
-            return GestureDecision(name=scroll_name, pointer_x=pointer_x, pointer_y=pointer_y, action="scroll", scroll_delta=filtered_scroll_delta, move_enabled=False, strength=max(0.0, min(1.0, abs(filtered_scroll_delta) * 40.0)))
-        # This line returns the open-palm move state when all fingers are visible.
-        if open_palm:
-            # This line builds the movement-only gesture result.
-            return GestureDecision(name="Open Palm", pointer_x=pointer_x, pointer_y=pointer_y, action="move", scroll_delta=0.0, move_enabled=True, strength=max(0.0, min(1.0, two_finger_spacing)))
-        # This line returns a default move state for partial but usable hand poses.
-        return GestureDecision(name="Tracking", pointer_x=pointer_x, pointer_y=pointer_y, action="move", scroll_delta=0.0, move_enabled=True, strength=0.4)
+    def __init__(self) -> None:
+        self.drag_hold = DRAG_HOLD_SECONDS
+        self.reset()
+        self.last_tap = None
+
+    def reset(self) -> bool:
+        """Forget the current hand. Returns True if a drag has to be released."""
+        was_dragging = getattr(self, "dragging", False)
+        self.pose = "tracking"
+        self.candidate, self.candidate_since, self.candidate_frames = None, 0.0, 0
+        self.pinch_started = None
+        self.pinch_origin = None
+        self.dragging = False
+        self.scroll_y = None
+        return was_dragging
+
+    def stable_pose(self, raw: str, now: float):
+        """Return (current pose, whether it changed on this frame)."""
+        if raw == self.pose:
+            self.candidate = None
+            return self.pose, False
+        if raw != self.candidate:
+            self.candidate, self.candidate_since, self.candidate_frames = raw, now, 0
+        self.candidate_frames += 1
+        if self.candidate_frames >= CONFIRM_FRAMES and now - self.candidate_since >= CONFIRM_SECONDS:
+            self.pose, self.candidate = raw, None
+            return self.pose, True
+        return self.pose, False
+
+    def interpret(self, landmarks, now: float | None = None, aspect: float = 16 / 9) -> GestureDecision:
+        now = time.monotonic() if now is None else now
+        raw, strength = classify(landmarks, self.pose, aspect)
+        previous = self.pose
+        pose, entered = self.stable_pose(raw, now)
+        # the knuckle moves far less than the fingertips while pinching
+        x, y = landmarks[INDEX_MCP]
+
+        def decision(action, name=None, **extra):
+            return GestureDecision(name or NAMES[pose], x, y, action, strength=strength, **extra)
+
+        if previous == "pinch" and pose != "pinch":
+            was_dragging, self.dragging = self.dragging, False
+            self.pinch_started = None
+            return decision("drag_end" if was_dragging else "click", "Pinch Released")
+
+        if raw != pose:
+            # between two poses: hold still so the cursor does not drift
+            return decision("drag" if self.dragging else "none", move_enabled=self.dragging)
+
+        if pose != "two_apart":
+            self.scroll_y = None
+
+        if pose == "pinch":
+            if entered:
+                self.pinch_started, self.pinch_origin = now, (x, y)
+            if not self.dragging and (now - self.pinch_started >= self.drag_hold
+                                      or math.dist((x, y), self.pinch_origin) > DRAG_MOVE):
+                self.dragging = True
+            if self.dragging:
+                return decision("drag", "Drag", move_enabled=True)
+            return decision("none")
+        if pose == "right":
+            return decision("right_click" if entered else "none")
+        if pose == "two_together":
+            if entered:
+                if self.last_tap is not None and now - self.last_tap <= DOUBLE_TAP_SECONDS:
+                    self.last_tap = None
+                    return decision("media_toggle", "Double Tap Media")
+                self.last_tap = now
+            return decision("pause")
+        if pose == "two_apart":
+            current = (landmarks[8][1] + landmarks[12][1]) / 2
+            delta = 0.0
+            if self.scroll_y is None:
+                self.scroll_y = current
+            elif abs(self.scroll_y - current) >= 0.008:
+                delta, self.scroll_y = self.scroll_y - current, current
+            return decision("scroll", scroll_delta=delta)
+        if pose in ("palm", "point"):
+            return decision("move", move_enabled=True)
+        return decision("pause")
